@@ -32,7 +32,8 @@ export const supabase: SupabaseClient | null = isSupabaseConfigured
 
 /**
  * Returns the active Supabase access token when a user is signed in,
- * falling back to the publishable/anon key for the pre-auth stage.
+ * falling back to the public client key if no session is present.
+ * (Authenticated room-member policies still require a signed-in JWT.)
  */
 export async function getSupabaseBearerToken(): Promise<string> {
   if (!supabase) return SUPABASE_KEY;

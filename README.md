@@ -79,17 +79,18 @@ cp .env.example .env.local
 | Variable | Required | Description |
 | --- | --- | --- |
 | `VITE_SUPABASE_URL` | Yes | Your Supabase project URL (`https://<project-ref>.supabase.co` or `http://127.0.0.1:54321` for local CLI). |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Yes* | Modern client publishable key (`sb_publishable_...`). |
-| `VITE_SUPABASE_ANON_KEY` | Fallback* | Legacy anon key — used automatically if `VITE_SUPABASE_PUBLISHABLE_KEY` is omitted. |
-| `VITE_SUPABASE_SONGS_BUCKET` | No | Private storage bucket name (defaults to `songs`). |
-| `VITE_SHOW_SAMPLE_DATA` | No | Show built-in sample songs alongside uploaded room songs. Defaults to `true` in dev and `false` in configured production builds. |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Yes* | Modern client publishable key (`sb_publishable_...`). **Public browser key only** — never use a `service_role` / `sb_secret_...` key. |
+| `VITE_SUPABASE_ANON_KEY` | Fallback* | Legacy public `anon` key — used automatically only if `VITE_SUPABASE_PUBLISHABLE_KEY` is omitted. |
+| `VITE_SUPABASE_SONGS_BUCKET` | No | Private storage bucket name (defaults to `songs`). Keep as `songs` unless you also update `bucket_id = 'songs'` in migrations #1 and #2. |
+| `VITE_SHOW_SAMPLE_DATA` | No | Show built-in sample songs alongside uploaded room songs. Defaults to `true` in `npm run dev` and `false` in **all** `npm run build` production builds. Set to `false` in `.env.local` to test with uploaded room songs only. |
 
-\* Provide either `VITE_SUPABASE_PUBLISHABLE_KEY` or `VITE_SUPABASE_ANON_KEY`.
+\* Provide either `VITE_SUPABASE_PUBLISHABLE_KEY` or `VITE_SUPABASE_ANON_KEY`. Do not set both to secret keys, and never commit `.env.local` (it is ignored by `.gitignore`).
 
 ## Database & Storage Migrations
 
-Run all five migrations **in order**:
-1. [`supabase/migrations/20261220000000_create_songs_storage.sql`](supabase/migrations/20261220000000_create_songs_storage.sql) — creates `public.songs` and the private `songs` storage bucket.
+Run all five migrations **strictly in order** — migration #1 temporarily creates pre-auth `anon` policies that migration #2 immediately drops and replaces with strict `authenticated` room-member policies. **Do not stop after migration #1.**
+
+1. [`supabase/migrations/20261220000000_create_songs_storage.sql`](supabase/migrations/20261220000000_create_songs_storage.sql) — creates `public.songs` and the private `songs` storage bucket (`public = false`, `50 MiB` limit).
 2. [`supabase/migrations/20261220010000_private_rooms_auth.sql`](supabase/migrations/20261220010000_private_rooms_auth.sql) — creates `public.profiles`, `public.rooms`, `public.room_members`, 2-user capacity trigger, atomic RPCs (`create_room`, `join_room_by_code`, `get_my_room`, `leave_room`), room-scoped `songs.room_id`, and replaces all pre-auth policies with strict `authenticated` member-only RLS on database tables and `storage.objects`.
 3. [`supabase/migrations/20261220020000_listen_together_playback.sql`](supabase/migrations/20261220020000_listen_together_playback.sql) — creates `public.room_playback_state`, strict member-only RLS, atomic RPCs (`get_room_playback_state`, `update_room_playback_state`), and adds the table to `supabase_realtime`.
 4. [`supabase/migrations/20261220030000_shared_queue.sql`](supabase/migrations/20261220030000_shared_queue.sql) — creates `public.room_queue_items`, adds `repeat_mode` / `is_shuffled` to `room_playback_state`, adds queue & mode RPCs (`get_room_queue`, `add_to_room_queue`, `remove_from_room_queue`, `reorder_room_queue`, `clear_room_queue`, `update_room_playback_modes`, `advance_room_queue`), and adds `room_queue_items` to `supabase_realtime`.
@@ -100,9 +101,82 @@ Apply via Supabase CLI:
 npx supabase link --project-ref <your-project-ref>
 npx supabase db push
 ```
-Or paste each migration file sequentially into the Supabase SQL Editor and click **Run**.
+Or paste each migration file **one by one (1 → 5)** into the Supabase **SQL Editor** and click **Run** after each file succeeds.
 
-> For immediate testing without email verification delays during local development, you can disable "Confirm email" under **Authentication → Providers → Email** in Supabase.
+### Verify Migrations (SQL Editor)
+Run this read-only check after applying migrations 1–5:
+```sql
+-- 1. Confirm private bucket
+select id, public, file_size_limit, allowed_mime_types
+from storage.buckets
+where id = 'songs';
+
+-- 2. Confirm RLS is enabled on all app tables
+select tablename, rowsecurity
+from pg_tables
+where schemaname = 'public'
+  and tablename in (
+    'profiles', 'rooms', 'room_members', 'songs',
+    'room_playback_state', 'room_queue_items',
+    'user_favorites', 'user_recently_played',
+    'room_playlists', 'room_playlist_tracks'
+  )
+order by tablename;
+
+-- 3. Confirm Realtime publication includes the 4 live tables
+select tablename
+from pg_publication_tables
+where pubname = 'supabase_realtime'
+  and schemaname = 'public'
+order by tablename;
+```
+Expected results: `songs` has `public = false` and `file_size_limit = 52428800`; all 10 tables show `rowsecurity = true`; `supabase_realtime` includes `room_playback_state`, `room_playlists`, `room_playlist_tracks`, and `room_queue_items`.
+
+## Supabase Dashboard Settings & Auth Redirects
+
+Configure these in the Supabase Dashboard before running a live test:
+
+1. **Authentication → Providers → Email**:
+   - Ensure **Email** provider is enabled.
+   - For a fast manual smoke test without waiting for inbox confirmation, you may temporarily turn **Confirm email** OFF; turn it back **ON** for production.
+2. **Authentication → URL Configuration**:
+   - Set **Site URL** to `http://localhost:5173` during local smoke testing (or your deployed HTTPS origin in production).
+     *Note:* `signUpWithEmail()` does not pass a per-request `emailRedirectTo`, so email confirmation links redirect to **Site URL**. If an invited user confirms their email via a link, ask them to reopen the room invite link (`/?invite=SYNC-XXXX-XXXX`) after signing in.
+   - Add all origins you test with to **Redirect URLs**:
+     - `http://localhost:5173/**` (Vite dev server)
+     - `http://127.0.0.1:5173/**` (if opened via loopback IP)
+     - `http://localhost:4173/**` (Vite preview server)
+     - `https://<your-production-domain>/**` (production deploy)
+3. **Storage → Buckets**:
+   - Confirm bucket `songs` exists with **Public bucket = OFF** and `50 MiB` upload limit.
+4. **Database → Replication (Realtime)**:
+   - Confirm `room_playback_state`, `room_queue_items`, `room_playlists`, and `room_playlist_tracks` are enabled in `supabase_realtime`.
+5. **Project Settings → API**:
+   - Copy **Project URL** into `VITE_SUPABASE_URL` and the **publishable** (or legacy `anon`) key into `VITE_SUPABASE_PUBLISHABLE_KEY`. **Never** copy the `service_role` / secret key into `.env.local` or hosting settings.
+
+## Running Locally & Manual Smoke Test (Two Browser Sessions)
+
+1. Create `.env.local` from [.env.example](.env.example) and fill in `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` (also set `VITE_SHOW_SAMPLE_DATA=false` to mirror production).
+2. Install and start the dev server:
+   ```bash
+   npm install
+   npm run dev
+   ```
+   *(Or test the production bundle directly with `npm run build && npm run preview` on `http://localhost:4173`.)*
+3. Open **two isolated sessions** (for example, a normal window and an Incognito/Private window, or two different browsers) so `localStorage` auth sessions stay separate:
+   - **Session A (Host)** → `http://localhost:5173`
+   - **Session B (Partner)** → open the copied invite link from Session A
+4. Walk through this checklist:
+   1. **Accounts & Room**: Sign up in Session A, create a room (note `SYNC-XXXX-XXXX`), and copy the **Invite Link**. Open the invite link in Session B, sign up as a second user, and join. Both windows should show `2/2` and **Connected**.
+   2. **Capacity & Privacy**: (Optional) Try joining with a 3rd account in another private window — it should fail with a room-full message. Also confirm unauthenticated direct requests to `/storage/v1/object/public/songs/<path>` are denied.
+   3. **Uploads & Shared Library**: Upload a valid `.mp3` in Session A and a second `.mp3` in Session B. Confirm progress bars complete, metadata loads, and both sessions display both tracks without refreshing.
+   4. **Listen Solo**: In Session A (with **Listen Solo** selected), play, seek, and pause a song. Confirm Session B does not start playing or change state.
+   5. **Listen Together**: Switch both sessions to **Listen Together**. Click **Play Together** in Session A. If Session B's browser blocks autoplay, click **Join Listening**. Test **pause**, **resume**, **seek**, and **next/previous** from both sessions.
+   6. **Shared Queue**: Open the queue drawer from the bottom player on both sessions. Add songs from each session, verify `Added by <name>`, reorder, remove one, toggle **Repeat** / **Shuffle**, and let a short track finish to confirm it advances once for both users.
+   7. **Private Favorites & Recently Played**: Favorite a song and play a track in Session A. Confirm it appears in Session A's **Favorites** and **Recently Played**, and does **not** appear in Session B's **Favorites** or **Recently Played**.
+   8. **Shared Playlists**: Create a playlist in Session A, verify it appears in Session B, rename/edit description in Session B, add/reorder/remove a song, and delete it (confirm both stay in sync).
+   9. **Reconnect & Refresh**: Toggle Offline in Session B DevTools (**Network → Offline**), upload a song or change playback in Session A, then go back Online — confirm Session B catches up. Refresh both browsers and confirm auth sessions, `2/2` membership, library, queue, playlists, and private favorites persist (mode resets safely to **Listen Solo** until re-enabled).
+   10. **Cleanup**: Delete a test song from the UI and verify it disappears from both libraries and from the `songs` bucket in Supabase Storage.
 
 ## Deployment Instructions
 

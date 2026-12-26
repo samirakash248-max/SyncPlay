@@ -172,6 +172,7 @@ export default function App() {
   const createdUrlsRef = useRef<string[]>([]);
   const clearAudioRef = useRef<() => void>(() => {});
   const seekSyncTimerRef = useRef<number | null>(null);
+  const pendingSeekUntilRef = useRef(0);
   const serverOffsetMsRef = useRef(0);
   const lastAppliedVersionRef = useRef(0);
   const sharedPlaybackRef = useRef<RoomPlaybackState | null>(null);
@@ -211,6 +212,14 @@ export default function App() {
   useEffect(() => {
     soloQueueRef.current = soloQueue;
   }, [soloQueue]);
+
+  const cancelPendingSeekSync = useCallback(() => {
+    if (seekSyncTimerRef.current !== null) {
+      window.clearTimeout(seekSyncTimerRef.current);
+      seekSyncTimerRef.current = null;
+    }
+    pendingSeekUntilRef.current = 0;
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -394,6 +403,7 @@ export default function App() {
         }
         setNeedsJoinListening(false);
         setSyncAttribution(null);
+        cancelPendingSeekSync();
         lastAppliedVersionRef.current = 0;
         sharedPlaybackRef.current = null;
         setUploadedTracks((prev) => prev.filter((t) => t.source === 'local'));
@@ -406,7 +416,7 @@ export default function App() {
       cancelled = true;
       listener.subscription.unsubscribe();
     };
-  }, []);
+  }, [cancelPendingSeekSync]);
 
   // Remember room membership after refreshing or signing back in
   useEffect(() => {
@@ -623,8 +633,11 @@ export default function App() {
       }
 
       const targetTrack = tracks.find((t) => t.id === targetId);
-      if (!targetTrack && activeRoomId) {
-        void loadRoomSongs(activeRoomId);
+      if (!targetTrack) {
+        if (activeRoomId) {
+          void loadRoomSongs(activeRoomId);
+        }
+        return;
       }
 
       const expectedPos = computeExpectedPosition(
@@ -780,7 +793,9 @@ export default function App() {
       void advanceRoomQueue(activeRoomId, expectedVersion, profile.displayName)
         .then((res) => {
           serverOffsetMsRef.current = res.offsetMs;
-          setSharedQueue(res.queue);
+          if (!res.snapshot.state || res.snapshot.state.version >= lastAppliedVersionRef.current) {
+            setSharedQueue(res.queue);
+          }
           if (res.snapshot.state) {
             applyRemoteSnapshotRef.current(res.snapshot, {
               forceReconcile: !res.applied,
@@ -812,6 +827,7 @@ export default function App() {
     if (!isSyncActive || !sharedPlayback?.is_playing || needsJoinListening) return;
 
     const correctDrift = () => {
+      if (Date.now() < pendingSeekUntilRef.current) return;
       const state = sharedPlaybackRef.current;
       if (!state || !state.is_playing || !state.current_song_id) return;
       if (currentTrack?.id !== state.current_song_id) return;
@@ -846,6 +862,18 @@ export default function App() {
     playbackDuration,
     sharedPlayback?.is_playing,
   ]);
+
+  // Reconcile pending remote track once room songs finish loading after reconnect / late join
+  useEffect(() => {
+    if (!isSyncActive) return;
+    const state = sharedPlaybackRef.current;
+    if (!state?.current_song_id || currentTrack?.id === state.current_song_id) return;
+    if (!tracks.some((t) => t.id === state.current_song_id)) return;
+    applyRemoteSnapshotRef.current(
+      { state, server_now: state.updated_at },
+      { forceReconcile: true },
+    );
+  }, [currentTrack?.id, isSyncActive, tracks]);
 
   // Reset shared playback cache whenever the active room changes
   useEffect(() => {
@@ -1020,6 +1048,7 @@ export default function App() {
       }
       setNeedsJoinListening(false);
       setSyncAttribution(null);
+      cancelPendingSeekSync();
       lastAppliedVersionRef.current = 0;
       sharedPlaybackRef.current = null;
       setUploadedTracks((prev) => prev.filter((t) => t.source === 'local'));
@@ -1029,7 +1058,7 @@ export default function App() {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Sign-out failed.');
     }
-  }, [clearAudio, showToast]);
+  }, [cancelPendingSeekSync, clearAudio, showToast]);
 
   const handleCreateRoom = useCallback(
     async (name: string) => {
@@ -1086,6 +1115,7 @@ export default function App() {
       }
       setNeedsJoinListening(false);
       setSyncAttribution(null);
+      cancelPendingSeekSync();
       lastAppliedVersionRef.current = 0;
       sharedPlaybackRef.current = null;
       setUploadedTracks((prev) => prev.filter((t) => t.source === 'local'));
@@ -1099,7 +1129,7 @@ export default function App() {
     } finally {
       setIsLeavingRoom(false);
     }
-  }, [clearAudio, roomSnapshot, sampleTracks, showToast]);
+  }, [cancelPendingSeekSync, clearAudio, roomSnapshot, sampleTracks, showToast]);
 
   const recordSongPlayed = useCallback(
     (trackId: string) => {
@@ -1131,6 +1161,7 @@ export default function App() {
 
   const handlePlayTrack = useCallback(
     (trackId: string) => {
+      cancelPendingSeekSync();
       const found = tracks.find((t) => t.id === trackId);
       if (currentTrack && trackId === currentTrack.id) {
         if (playbackError) {
@@ -1164,6 +1195,7 @@ export default function App() {
       }
     },
     [
+      cancelPendingSeekSync,
       currentTrack,
       getActualTime,
       isPlaying,
@@ -1178,6 +1210,7 @@ export default function App() {
 
   const handleTogglePlayPause = useCallback(() => {
     if (!currentTrack) return;
+    cancelPendingSeekSync();
     if (!isPlaying && playbackError) {
       retryCurrentTrack();
       setAnnouncement(`Retrying ${currentTrack.title}`);
@@ -1194,7 +1227,7 @@ export default function App() {
         positionSeconds: getActualTime(),
       });
     }
-  }, [currentTrack, getActualTime, isPlaying, playbackError, pushSyncAction, retryCurrentTrack]);
+  }, [cancelPendingSeekSync, currentTrack, getActualTime, isPlaying, playbackError, pushSyncAction, retryCurrentTrack]);
 
   useEffect(() => {
     togglePlayPauseRef.current = handleTogglePlayPause;
@@ -1202,6 +1235,7 @@ export default function App() {
 
   const handlePlayTogether = useCallback(() => {
     if (!currentTrack) return;
+    cancelPendingSeekSync();
     if (listeningMode !== 'together') {
       isSyncActiveRef.current = Boolean(isSupabaseConfigured && activeRoomId && profile);
       setListeningMode('together');
@@ -1217,7 +1251,7 @@ export default function App() {
         positionSeconds: startPos,
       });
     }
-  }, [activeRoomId, currentTrack, getActualTime, listeningMode, profile, pushSyncAction]);
+  }, [activeRoomId, cancelPendingSeekSync, currentTrack, getActualTime, listeningMode, profile, pushSyncAction]);
 
   const handleJoinListening = useCallback(() => {
     const state = sharedPlaybackRef.current;
@@ -1247,13 +1281,23 @@ export default function App() {
       if (seekSyncTimerRef.current !== null) {
         window.clearTimeout(seekSyncTimerRef.current);
       }
+      pendingSeekUntilRef.current = Date.now() + 2500;
       const songId = currentTrack.id;
       const playState = isPlaying;
       seekSyncTimerRef.current = window.setTimeout(() => {
+        seekSyncTimerRef.current = null;
+        if (!isSyncActiveRef.current) {
+          pendingSeekUntilRef.current = 0;
+          return;
+        }
         void pushSyncAction({
           songId,
           isPlaying: playState,
           positionSeconds: seconds,
+        }).finally(() => {
+          if (seekSyncTimerRef.current === null) {
+            pendingSeekUntilRef.current = 0;
+          }
         });
       }, 80);
     },
@@ -1261,6 +1305,7 @@ export default function App() {
   );
 
   const handleNext = useCallback(() => {
+    cancelPendingSeekSync();
     if (!isSyncActiveRef.current) {
       const queue = soloQueueRef.current;
       if (queue.length > 0) {
@@ -1300,7 +1345,9 @@ export default function App() {
       void advanceRoomQueue(activeRoomId, null, profile.displayName)
         .then((res) => {
           serverOffsetMsRef.current = res.offsetMs;
-          setSharedQueue(res.queue);
+          if (!res.snapshot.state || res.snapshot.state.version >= lastAppliedVersionRef.current) {
+            setSharedQueue(res.queue);
+          }
           if (res.snapshot.state) {
             applyRemoteSnapshotRef.current(res.snapshot, {
               forceReconcile: true,
@@ -1340,6 +1387,7 @@ export default function App() {
     });
   }, [
     activeRoomId,
+    cancelPendingSeekSync,
     currentTrack,
     currentTrackIndex,
     isPlaying,
@@ -1354,6 +1402,7 @@ export default function App() {
   ]);
 
   const handlePrev = useCallback(() => {
+    cancelPendingSeekSync();
     if (!isSyncActiveRef.current) {
       localPlayPrev();
       return;
@@ -1378,6 +1427,7 @@ export default function App() {
       positionSeconds: 0,
     });
   }, [
+    cancelPendingSeekSync,
     currentTrack,
     currentTrackIndex,
     getActualTime,
@@ -1616,6 +1666,7 @@ export default function App() {
 
   const handlePlayQueueItem = useCallback(
     (item: DisplayQueueItem) => {
+      cancelPendingSeekSync();
       if (isSyncActiveRef.current && activeRoomId) {
         setNeedsJoinListening(false);
         selectTrackAndReset(item.songId, true);
@@ -1637,11 +1688,12 @@ export default function App() {
       setSoloQueue((prev) => prev.filter((q) => q.id !== item.id));
       selectTrackAndReset(item.songId, true);
     },
-    [activeRoomId, pushSyncAction, selectTrackAndReset],
+    [activeRoomId, cancelPendingSeekSync, pushSyncAction, selectTrackAndReset],
   );
 
   const handleModeChange = useCallback(
     (mode: ListeningMode) => {
+      cancelPendingSeekSync();
       const willSync = mode === 'together' && isSupabaseConfigured && Boolean(activeRoomId && profile);
       isSyncActiveRef.current = willSync;
       setListeningMode(mode);
@@ -1655,7 +1707,7 @@ export default function App() {
         }
       }
     },
-    [activeRoomId, profile, resyncSharedPlayback, showToast],
+    [activeRoomId, cancelPendingSeekSync, profile, resyncSharedPlayback, showToast],
   );
 
   const handleTogglePartnerPreview = useCallback(() => {
